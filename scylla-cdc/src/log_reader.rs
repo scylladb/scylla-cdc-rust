@@ -27,7 +27,6 @@ use tracing::warn;
 
 use crate::cdc_types::CqlTimestampExt;
 use crate::cdc_types::GenerationTimestamp;
-use crate::cdc_types::make_idempotent_statement;
 use crate::checkpoints::CDCCheckpointSaver;
 use crate::consumer::ConsumerFactory;
 use crate::stream_generations::get_generation_fetcher;
@@ -65,29 +64,6 @@ impl CDCLogReader {
     pub fn stop(&mut self) {
         let _ = self.end_timestamp.send(CqlTimestamp::MIN);
     }
-
-    /// Checks if the given keyspace uses tablets by querying system_schema.scylla_keyspaces.
-    async fn uses_tablets(session: &Session, keyspace: &str) -> anyhow::Result<bool> {
-        let statement = make_idempotent_statement(
-            "SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = ?"
-                .to_owned(),
-        );
-
-        // the query may fail on old scylla versions that don't have this table. in this case return
-        // false because it doesn't support tablets.
-        let result = match session.query_unpaged(statement, (keyspace,)).await {
-            Ok(r) => r,
-            Err(_) => return Ok(false),
-        };
-        let rows_result = result.into_rows_result()?;
-        let value = rows_result.maybe_first_row::<(Option<i32>,)>()?;
-        if let Some((tablets_val,)) = value
-            && tablets_val.is_some()
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    }
 }
 
 struct CDCReaderWorker {
@@ -99,7 +75,6 @@ struct CDCReaderWorker {
     end_timestamp_receiver: tokio::sync::watch::Receiver<CqlTimestamp>,
     consumer_factory: Arc<dyn ConsumerFactory>,
     config: CDCReaderConfig,
-    uses_tablets: bool,
 }
 
 impl CDCReaderWorker {
@@ -112,12 +87,7 @@ impl CDCReaderWorker {
     /// After encountering first errors, all stream readers are gracefully stopped.
     /// If multiple errors were encountered, only the first one is returned and the following errors are logged at WARNING level.
     async fn run(&mut self) -> anyhow::Result<()> {
-        let fetcher = get_generation_fetcher(
-            &self.session,
-            &self.keyspace,
-            &self.table_name,
-            self.uses_tablets,
-        );
+        let fetcher = get_generation_fetcher(&self.session, &self.keyspace, &self.table_name);
         let (mut generation_receiver, _future_handle) = fetcher
             .clone()
             .fetch_generations_continuously(
@@ -523,8 +493,6 @@ impl CDCLogReaderBuilder {
             );
         }
 
-        let uses_tablets = CDCLogReader::uses_tablets(&session, &keyspace).await?;
-
         let config = CDCReaderConfig {
             lower_timestamp: start_timestamp,
             window_size: self.window_size,
@@ -545,7 +513,6 @@ impl CDCLogReaderBuilder {
             end_timestamp_receiver,
             consumer_factory,
             config,
-            uses_tablets,
         };
 
         let (fut, handle) = async move { cdc_reader_worker.run().await }.remote_handle();

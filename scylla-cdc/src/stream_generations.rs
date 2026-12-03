@@ -1,15 +1,24 @@
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::future::RemoteHandle;
 use futures::stream::StreamExt;
 use scylla::client::session::Session;
+use scylla::errors::DbError;
+use scylla::errors::ExecutionError;
+use scylla::errors::RequestAttemptError;
 use scylla::statement::Consistency;
 use scylla::statement::unprepared::Statement;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
+use tracing::debug;
+use tracing::info;
 use tracing::warn;
 
 use crate::cdc_types::GenerationTimestamp;
@@ -432,6 +441,477 @@ impl GenerationFetcher for TabletsGenerationFetcher {
     }
 }
 
+/// The timestamp that `system.cdc_timestamps` lists for a table migrated from vnodes,
+/// standing for the vnode-based generations: changes from before the table's next
+/// timestamp are in them. Its stream never contains data.
+const VNODE_ERA: CqlTimestamp = CqlTimestamp(0);
+
+/// Where the changes of a generation are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The cluster-wide vnode-based generations.
+    Vnodes,
+    /// The table's own tablet stream sets.
+    Tablets,
+}
+
+/// What `system.cdc_timestamps` lists for a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableStreams {
+    /// Not looked up yet, or not listed by the node asked while the keyspace used tablets
+    /// at the start.
+    Unknown,
+    /// No rows while the keyspace used vnodes at the start, or the lookup was rejected.
+    Unlisted,
+    /// Only the epoch: the keyspace was migrated to tablets, the switch isn't written yet.
+    EpochOnly,
+    /// The epoch, then the switch: changes from the switch on are in tablet stream sets.
+    Switched(CqlTimestamp),
+    /// The first timestamp isn't the epoch: all changes are in tablet stream sets.
+    Native(CqlTimestamp),
+}
+
+impl TableStreams {
+    /// Reads a lookup of the table's timestamps, sorted ascending.
+    fn from_lookup(timestamps: &[GenerationTimestamp]) -> TableStreams {
+        match timestamps {
+            [] => TableStreams::Unlisted,
+            [first] if first.timestamp == VNODE_ERA => TableStreams::EpochOnly,
+            [first, switch, ..] if first.timestamp == VNODE_ERA => {
+                TableStreams::Switched(switch.timestamp)
+            }
+            [first, ..] => TableStreams::Native(first.timestamp),
+        }
+    }
+
+    /// Merges a newer lookup, which may come from a node lagging behind an earlier one:
+    /// the state only moves forward.
+    fn merge(self, seen: TableStreams) -> TableStreams {
+        match (self, seen) {
+            (TableStreams::Unknown, seen) => seen,
+            (TableStreams::Switched(_) | TableStreams::Native(_), _) => self,
+            // Read from the vnode-based generations so far, and the epoch was missed:
+            // hand over at the first stream set.
+            (TableStreams::Unlisted | TableStreams::EpochOnly, TableStreams::Native(first)) => {
+                TableStreams::Switched(first)
+            }
+            (TableStreams::Unlisted, TableStreams::EpochOnly)
+            | (TableStreams::Unlisted | TableStreams::EpochOnly, TableStreams::Switched(_)) => seen,
+            (TableStreams::Unlisted | TableStreams::EpochOnly, _) => self,
+        }
+    }
+}
+
+/// The server's error, if it rejected the query as invalid (a server without the table)
+/// or as unauthorized.
+fn rejection(err: &anyhow::Error) -> Option<&DbError> {
+    match err.downcast_ref::<ExecutionError>() {
+        Some(ExecutionError::LastAttemptError(RequestAttemptError::DbError(
+            error @ (DbError::Invalid | DbError::Unauthorized),
+            _,
+        ))) => Some(error),
+        _ => None,
+    }
+}
+
+/// Tells whether the keyspace of the table uses tablets.
+pub(crate) type UsesTablets =
+    Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<bool>> + Send + Sync>;
+
+/// Implementation of GenerationFetcher that follows one table across the migration of
+/// its keyspace from vnodes to tablets: the vnode-based generations up to the table's
+/// switch, then the table's tablet stream sets.
+pub(crate) struct HybridGenerationFetcher {
+    // `keyspace.table`, for logs.
+    table_name: String,
+    vnodes: Arc<dyn GenerationFetcher>,
+    tablets: Arc<dyn GenerationFetcher>,
+    uses_tablets: UsesTablets,
+    state: Mutex<HybridState>,
+}
+
+struct HybridState {
+    table: TableStreams,
+    // The source each generation was handed out from.
+    sources: HashMap<GenerationTimestamp, Source>,
+    // The streams listed when a stream set of the table was handed out.
+    streams: HashMap<GenerationTimestamp, Vec<Vec<StreamID>>>,
+    // Whether the keyspace used tablets at the first lookup.
+    keyspace_used_tablets: Option<bool>,
+    warned_unauthorized: bool,
+}
+
+impl HybridGenerationFetcher {
+    pub(crate) fn new(
+        table_name: String,
+        vnodes: Arc<dyn GenerationFetcher>,
+        tablets: Arc<dyn GenerationFetcher>,
+        uses_tablets: UsesTablets,
+    ) -> HybridGenerationFetcher {
+        HybridGenerationFetcher {
+            table_name,
+            vnodes,
+            tablets,
+            uses_tablets,
+            state: Mutex::new(HybridState {
+                table: TableStreams::Unknown,
+                sources: HashMap::new(),
+                streams: HashMap::new(),
+                keyspace_used_tablets: None,
+                warned_unauthorized: false,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, HybridState> {
+        self.state.lock().unwrap()
+    }
+
+    fn fetcher(&self, source: Source) -> &dyn GenerationFetcher {
+        match source {
+            Source::Vnodes => self.vnodes.as_ref(),
+            Source::Tablets => self.tablets.as_ref(),
+        }
+    }
+
+    async fn keyspace_used_tablets(&self) -> anyhow::Result<bool> {
+        if let Some(used) = self.state().keyspace_used_tablets {
+            return Ok(used);
+        }
+        let used = (self.uses_tablets)().await?;
+        Ok(*self.state().keyspace_used_tablets.get_or_insert(used))
+    }
+
+    /// Looks the table up in `system.cdc_timestamps`. Returns its state and the
+    /// timestamps listed, ascending.
+    async fn look_up_table(&self) -> anyhow::Result<(TableStreams, Vec<GenerationTimestamp>)> {
+        let used_tablets = self.keyspace_used_tablets().await?;
+        let (seen, timestamps) = match self.tablets.fetch_all_generations().await {
+            Ok(mut timestamps) => {
+                timestamps.sort();
+                let seen = match TableStreams::from_lookup(&timestamps) {
+                    TableStreams::Unlisted if used_tablets => TableStreams::Unknown,
+                    seen => seen,
+                };
+                (seen, timestamps)
+            }
+            Err(err) => match rejection(&err) {
+                Some(DbError::Unauthorized) => {
+                    if (self.uses_tablets)().await? {
+                        return Err(err.context(format!(
+                            "The keyspace of {} uses tablets: reading it needs SELECT on \
+                            system.cdc_timestamps and system.cdc_streams",
+                            self.table_name
+                        )));
+                    }
+                    if !std::mem::replace(&mut self.state().warned_unauthorized, true) {
+                        warn!(
+                            "Reading {} from the vnode-based generations: {err}. If its keyspace \
+                            is migrated to tablets, it's read no further than the switch to \
+                            tablet streams until SELECT on system.cdc_timestamps and \
+                            system.cdc_streams is granted.",
+                            self.table_name
+                        );
+                    }
+                    (TableStreams::Unlisted, Vec::new())
+                }
+                Some(_) => {
+                    debug!(
+                        "Reading {} from the vnode-based generations, the server rejected the lookup of its tablet streams: {err}",
+                        self.table_name
+                    );
+                    (TableStreams::Unlisted, Vec::new())
+                }
+                None => return Err(err),
+            },
+        };
+
+        let mut state = self.state();
+        let table = state.table.merge(seen);
+        if table != state.table {
+            info!(
+                "CDC streams of {} changed from {:?} to {:?}",
+                self.table_name, state.table, table
+            );
+            state.table = table;
+        }
+        Ok((table, timestamps))
+    }
+
+    fn source_of(&self, generation: &GenerationTimestamp) -> Source {
+        let state = self.state();
+        if let Some(source) = state.sources.get(generation) {
+            return *source;
+        }
+        match state.table {
+            TableStreams::Native(_) => Source::Tablets,
+            TableStreams::Switched(switch) if generation.timestamp >= switch => Source::Tablets,
+            _ => Source::Vnodes,
+        }
+    }
+
+    /// Hands a generation out, to be read from `source`. A stream set of the table is
+    /// handed out with the streams listed now, and only once they are listed, unless the
+    /// stream GC dropped it: returns `None` until then.
+    async fn hand_out(
+        &self,
+        generation: GenerationTimestamp,
+        source: Source,
+    ) -> anyhow::Result<Option<GenerationTimestamp>> {
+        let listed = self.state().streams.contains_key(&generation);
+        let streams = match source {
+            Source::Vnodes => None,
+            Source::Tablets if listed => None,
+            Source::Tablets => {
+                let streams = self.tablets.fetch_stream_ids(&generation).await?;
+                if !streams.is_empty() {
+                    Some(streams)
+                } else if self.dropped(&generation).await? {
+                    warn!(
+                        "The stream set of {} at {generation} was dropped by the stream GC, its changes are past the CDC TTL",
+                        self.table_name
+                    );
+                    None
+                } else {
+                    debug!(
+                        "The streams of {} at {generation} aren't listed yet",
+                        self.table_name
+                    );
+                    return Ok(None);
+                }
+            }
+        };
+
+        let mut state = self.state();
+        state.sources.insert(generation.clone(), source);
+        if let Some(streams) = streams {
+            state.streams.insert(generation.clone(), streams);
+        }
+        Ok(Some(generation))
+    }
+
+    /// Whether the stream GC dropped a stream set of the table: a later one is listed, but
+    /// not this one.
+    async fn dropped(&self, generation: &GenerationTimestamp) -> anyhow::Result<bool> {
+        let (_, timestamps) = self.look_up_table().await?;
+        Ok(!timestamps.contains(generation)
+            && timestamps.last().is_some_and(|last| last > generation))
+    }
+
+    async fn fetch_next_from_tablets(
+        &self,
+        generation: &GenerationTimestamp,
+    ) -> anyhow::Result<Option<(GenerationTimestamp, Source)>> {
+        Ok(self
+            .tablets
+            .fetch_next_generation(generation)
+            .await?
+            .map(|next| (next, Source::Tablets)))
+    }
+
+    /// The generation after a vnode-based generation: the next vnode-based generation,
+    /// unless the switch comes first.
+    async fn fetch_next_from_vnodes(
+        &self,
+        generation: &GenerationTimestamp,
+    ) -> anyhow::Result<Option<(GenerationTimestamp, Source)>> {
+        let cached = self.state().table;
+        let switch = match cached {
+            TableStreams::Switched(switch) => switch,
+            TableStreams::Native(_) => return self.fetch_next_from_tablets(generation).await,
+            _ => {
+                let next = self.vnodes.fetch_next_generation(generation).await?;
+                match self.look_up_table().await?.0 {
+                    TableStreams::Switched(switch) => switch,
+                    TableStreams::Native(_) => {
+                        return self.fetch_next_from_tablets(generation).await;
+                    }
+                    _ => return Ok(next.map(|next| (next, Source::Vnodes))),
+                }
+            }
+        };
+
+        let next = self.vnodes.fetch_next_generation(generation).await?;
+        Ok(Some(match next {
+            Some(next) if next.timestamp < switch => (next, Source::Vnodes),
+            _ => {
+                if generation.timestamp >= switch {
+                    warn!(
+                        "The vnode-based generation {generation} of {} doesn't start before the switch to tablet streams at {}; reading the tablet streams from the switch",
+                        self.table_name, switch.0
+                    );
+                }
+                (GenerationTimestamp { timestamp: switch }, Source::Tablets)
+            }
+        }))
+    }
+}
+
+#[async_trait]
+impl GenerationFetcher for HybridGenerationFetcher {
+    // Newest first, like the tables.
+    async fn fetch_all_generations(&self) -> anyhow::Result<Vec<GenerationTimestamp>> {
+        let (table, table_timestamps) = self.look_up_table().await?;
+        let mut generations: Vec<(GenerationTimestamp, Source)> = match table {
+            TableStreams::Native(_) => table_timestamps
+                .into_iter()
+                .map(|generation| (generation, Source::Tablets))
+                .collect(),
+            TableStreams::Switched(switch) => self
+                .vnodes
+                .fetch_all_generations()
+                .await?
+                .into_iter()
+                .filter(|generation| generation.timestamp < switch)
+                .map(|generation| (generation, Source::Vnodes))
+                .chain(
+                    table_timestamps
+                        .into_iter()
+                        .filter(|generation| generation.timestamp >= switch)
+                        .map(|generation| (generation, Source::Tablets)),
+                )
+                .collect(),
+            TableStreams::Unknown => Vec::new(),
+            TableStreams::Unlisted | TableStreams::EpochOnly => self
+                .vnodes
+                .fetch_all_generations()
+                .await?
+                .into_iter()
+                .map(|generation| (generation, Source::Vnodes))
+                .collect(),
+        };
+        generations.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut state = self.state();
+        Ok(generations
+            .into_iter()
+            .map(|(generation, source)| {
+                state.sources.entry(generation.clone()).or_insert(source);
+                generation
+            })
+            .collect())
+    }
+
+    async fn get_latest_generation(&self, sleep_interval: time::Duration) -> GenerationTimestamp {
+        loop {
+            match self.fetch_all_generations().await {
+                Ok(generations) => {
+                    if let Some(generation) = generations.into_iter().next_back() {
+                        let source = self.source_of(&generation);
+                        match self.hand_out(generation, source).await {
+                            Ok(Some(generation)) => break generation,
+                            Ok(None) => {}
+                            Err(err) => warn!("Failed to fetch the streams of a generation: {err}"),
+                        }
+                    }
+                }
+                Err(err) => warn!("Failed to fetch all generations: {err}"),
+            }
+            sleep(sleep_interval).await
+        }
+    }
+
+    async fn fetch_generation_by_timestamp(
+        &self,
+        time: &CqlTimestamp,
+    ) -> anyhow::Result<Option<GenerationTimestamp>> {
+        let (table, _) = self.look_up_table().await?;
+        let (generation, source) = match table {
+            TableStreams::Unknown => {
+                return Err(anyhow::anyhow!(
+                    "{} isn't listed in system.cdc_timestamps yet",
+                    self.table_name
+                ));
+            }
+            TableStreams::Native(_) => (
+                self.tablets.fetch_generation_by_timestamp(time).await?,
+                Source::Tablets,
+            ),
+            TableStreams::Switched(switch) if *time >= switch => {
+                let generation = self
+                    .tablets
+                    .fetch_generation_by_timestamp(time)
+                    .await?
+                    .filter(|generation| generation.timestamp >= switch)
+                    .unwrap_or(GenerationTimestamp { timestamp: switch });
+                (Some(generation), Source::Tablets)
+            }
+            _ => (
+                self.vnodes.fetch_generation_by_timestamp(time).await?,
+                Source::Vnodes,
+            ),
+        };
+
+        let Some(generation) = generation else {
+            return Ok(None);
+        };
+        match self.hand_out(generation.clone(), source).await? {
+            Some(generation) => Ok(Some(generation)),
+            None => Err(anyhow::anyhow!(
+                "The streams of {} at {generation} aren't listed yet",
+                self.table_name
+            )),
+        }
+    }
+
+    async fn fetch_next_generation(
+        &self,
+        generation: &GenerationTimestamp,
+    ) -> anyhow::Result<Option<GenerationTimestamp>> {
+        let next = match self.source_of(generation) {
+            Source::Vnodes => self.fetch_next_from_vnodes(generation).await?,
+            Source::Tablets => self.fetch_next_from_tablets(generation).await?,
+        };
+
+        match next {
+            Some((next, source)) => self.hand_out(next, source).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn fetch_stream_ids(
+        &self,
+        generation: &GenerationTimestamp,
+    ) -> anyhow::Result<Vec<Vec<StreamID>>> {
+        let source = self.source_of(generation);
+        let listed = {
+            let mut state = self.state();
+            if source == Source::Tablets {
+                state.streams.retain(|listed, _| listed >= generation);
+            }
+            state.streams.get(generation).cloned()
+        };
+        match listed {
+            Some(streams) => Ok(streams),
+            None => self.fetcher(source).fetch_stream_ids(generation).await,
+        }
+    }
+}
+
+/// Whether the keyspace uses tablets, by `system_schema.scylla_keyspaces`. A server
+/// without that table doesn't support tablets.
+async fn keyspace_uses_tablets(session: &Session, keyspace: &str) -> anyhow::Result<bool> {
+    let statement = make_idempotent_statement(
+        "SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = ?"
+            .to_owned(),
+    );
+
+    let result = match session.query_unpaged(statement, (keyspace,)).await {
+        Ok(result) => result,
+        Err(err) => {
+            let err = anyhow::Error::new(err);
+            return match rejection(&err) {
+                Some(DbError::Invalid) => Ok(false),
+                _ => Err(err),
+            };
+        }
+    };
+    Ok(result
+        .into_rows_result()?
+        .maybe_first_row::<(Option<i32>,)>()?
+        .is_some_and(|(initial_tablets,)| initial_tablets.is_some()))
+}
+
 // Returns current cluster size in case of a success.
 async fn get_cluster_size(session: &Session) -> anyhow::Result<usize> {
     // We are using default consistency here since the system keyspace is special and
@@ -472,17 +952,24 @@ pub fn get_generation_fetcher(
     session: &Arc<scylla::client::session::Session>,
     keyspace: &str,
     table_name: &str,
-    uses_tablets: bool,
 ) -> Arc<dyn GenerationFetcher> {
-    if uses_tablets {
+    let probe_session = Arc::clone(session);
+    let probe_keyspace = keyspace.to_string();
+    let uses_tablets: UsesTablets = Box::new(move || {
+        let session = Arc::clone(&probe_session);
+        let keyspace = probe_keyspace.clone();
+        async move { keyspace_uses_tablets(&session, &keyspace).await }.boxed()
+    });
+    Arc::new(HybridGenerationFetcher::new(
+        format!("{keyspace}.{table_name}"),
+        Arc::new(VnodeGenerationFetcher::new(session)),
         Arc::new(TabletsGenerationFetcher::new(
             session,
             keyspace.to_string(),
             table_name.to_string(),
-        ))
-    } else {
-        Arc::new(VnodeGenerationFetcher::new(session))
-    }
+        )),
+        uses_tablets,
+    ))
 }
 
 #[cfg(test)]
