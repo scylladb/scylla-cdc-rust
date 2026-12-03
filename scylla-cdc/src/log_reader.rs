@@ -1224,6 +1224,64 @@ mod handover_tests {
         );
     }
 
+    // The last run saved V4, which a node lagging behind the switch let through after the resize.
+    #[tokio::test]
+    async fn resume_from_a_vnode_generation_after_a_later_stream_set_reads_from_the_switch() {
+        let h = resume_worker(&[V1, V4], &[EPOCH, SWITCH, RESIZE], V4);
+        h.wait_for_readers_of(&tablet_stream_set(RESIZE)).await;
+
+        let events = h.events();
+        assert_started_first(&events, &tablet_stream_set(SWITCH), SWITCH);
+        assert_handover(
+            &events,
+            &tablet_stream_set(SWITCH),
+            &tablet_stream_set(RESIZE),
+            RESIZE,
+        );
+        assert_eq!(h.saved_generations(), [SWITCH, RESIZE]);
+    }
+
+    // The node asked at the resume lists only the epoch, or the switch but not the resize.
+    #[tokio::test]
+    async fn resume_from_a_vnode_generation_after_a_later_stream_set_on_a_lagging_node() {
+        let all = [
+            tablet_stream_set(EPOCH),
+            tablet_stream_set(SWITCH),
+            tablet_stream_set(RESIZE),
+        ];
+
+        let h = resume_worker(&[V1, V4], &[EPOCH], V4);
+        h.wait_for_readers_of(&vnode_generation(V4)).await;
+        h.tablets.set(&all);
+        h.wait_for_readers_of(&tablet_stream_set(RESIZE)).await;
+        let events = h.events();
+        assert_handover(
+            &events,
+            &vnode_generation(V4),
+            &tablet_stream_set(SWITCH),
+            SWITCH,
+        );
+        assert_handover(
+            &events,
+            &tablet_stream_set(SWITCH),
+            &tablet_stream_set(RESIZE),
+            RESIZE,
+        );
+
+        let h = resume_worker(&[V1, V4], &[EPOCH, SWITCH], V4);
+        h.wait_for_readers_of(&tablet_stream_set(SWITCH)).await;
+        h.tablets.set(&all);
+        h.wait_for_readers_of(&tablet_stream_set(RESIZE)).await;
+        let events = h.events();
+        assert_started_first(&events, &tablet_stream_set(SWITCH), SWITCH);
+        assert_handover(
+            &events,
+            &tablet_stream_set(SWITCH),
+            &tablet_stream_set(RESIZE),
+            RESIZE,
+        );
+    }
+
     #[tokio::test]
     async fn server_without_cdc_timestamps_reads_vnode_generations() {
         let h = run_worker(&[V1], &[], V1 + 500);

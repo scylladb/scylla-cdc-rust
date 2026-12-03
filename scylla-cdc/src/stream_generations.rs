@@ -698,6 +698,17 @@ impl HybridGenerationFetcher {
             && timestamps.last().is_some_and(|last| last > generation))
     }
 
+    /// Whether a vnode-based generation starts at `time`. A rejected query counts as no.
+    async fn starts_vnode_generation(&self, time: &CqlTimestamp) -> anyhow::Result<bool> {
+        match self.vnodes.fetch_generation_by_timestamp(time).await {
+            Ok(generation) => {
+                Ok(generation.is_some_and(|generation| generation.timestamp == *time))
+            }
+            Err(err) if rejection(&err).is_some() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn fetch_next_from_tablets(
         &self,
         generation: &GenerationTimestamp,
@@ -828,12 +839,20 @@ impl GenerationFetcher for HybridGenerationFetcher {
                 Source::Tablets,
             ),
             TableStreams::Switched(switch) if *time >= switch => {
-                let generation = self
+                let in_force = self
                     .tablets
                     .fetch_generation_by_timestamp(time)
                     .await?
                     .filter(|generation| generation.timestamp >= switch)
                     .unwrap_or(GenerationTimestamp { timestamp: switch });
+                let generation = if in_force.timestamp != switch
+                    && in_force.timestamp != *time
+                    && self.starts_vnode_generation(time).await?
+                {
+                    GenerationTimestamp { timestamp: switch }
+                } else {
+                    in_force
+                };
                 (Some(generation), Source::Tablets)
             }
             _ => (
@@ -1150,6 +1169,8 @@ pub(crate) mod fake {
     pub(crate) const V3: i64 = 6_000;
     // The table's stream set after a tablet resize.
     pub(crate) const RESIZE: i64 = 7_000;
+    // A vnode-based generation created after the resize.
+    pub(crate) const V4: i64 = 8_000;
 
     /// A vnode-based generation; each group of streams is read by one reader.
     pub(crate) fn vnode_generation(timestamp: i64) -> StreamSet {
@@ -1157,6 +1178,7 @@ pub(crate) mod fake {
             V1 => &[&[0x11, 0x12], &[0x13]],
             V2 => &[&[0x21], &[0x22, 0x23]],
             V3 => &[&[0x31, 0x32]],
+            V4 => &[&[0x41]],
             _ => unreachable!("no vnode-based generation at {timestamp}"),
         };
         let groups = groups
@@ -1471,7 +1493,11 @@ mod hybrid_tests {
         assert_eq!(f.by_timestamp(RESIZE + 1).await, Some(RESIZE));
         assert_eq!(f.streams(RESIZE).await, tablet_stream_set(RESIZE).1);
         assert_eq!(f.next(RESIZE).await, None);
-        assert_eq!(f.vnodes.calls(), 0);
+        assert_eq!(
+            f.vnodes.calls(),
+            1,
+            "whether a vnode-based generation starts at RESIZE + 1"
+        );
     }
 
     // The stream GC dropped the epoch, or the table never used vnodes.
@@ -1515,6 +1541,48 @@ mod hybrid_tests {
         assert_eq!(f.by_timestamp(saved).await, Some(V2));
         assert_eq!(f.streams(V2).await, vnode_generation(V2).1);
         assert_eq!(f.next(V2).await, Some(SWITCH));
+    }
+
+    // The last run saved V4, which a node lagging behind the switch let through.
+    #[tokio::test]
+    async fn resume_from_a_vnode_generation_after_a_later_stream_set_reads_from_the_switch() {
+        let f = fixture(&[V1, V4], &[EPOCH, SWITCH, RESIZE]);
+
+        assert_eq!(f.by_timestamp(V4).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+        assert_eq!(f.by_timestamp(V4 + 1).await, Some(RESIZE));
+        assert_eq!(f.by_timestamp(RESIZE).await, Some(RESIZE));
+    }
+
+    // The node asked at the resume lists only the epoch, the switch but not the resize, or nothing.
+    #[tokio::test]
+    async fn resume_from_a_vnode_generation_on_a_node_lagging_behind_the_switch() {
+        let f = fixture(&[V1, V4], &[EPOCH]);
+        assert_eq!(f.by_timestamp(V4).await, Some(V4));
+        f.list(&[EPOCH, SWITCH, RESIZE]);
+        assert_eq!(f.next(V4).await, Some(SWITCH));
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+
+        let f = fixture(&[V1, V4], &[EPOCH, SWITCH]);
+        assert_eq!(f.by_timestamp(V4).await, Some(SWITCH));
+        f.list(&[EPOCH, SWITCH, RESIZE]);
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+
+        let f = fixture(&[V1, V4], &[]);
+        f.uses_tablets.store(true, Ordering::SeqCst);
+        let time = CqlTimestamp(V4);
+        assert!(f.hybrid.fetch_generation_by_timestamp(&time).await.is_err());
+        f.list(&[EPOCH, SWITCH, RESIZE]);
+        assert_eq!(f.by_timestamp(V4).await, Some(SWITCH));
+    }
+
+    // The reader's role may not read the vnode-based generations.
+    #[tokio::test]
+    async fn start_after_a_later_stream_set_without_access_to_vnode_generations() {
+        let f = fixture(&[V1, V4], &[EPOCH, SWITCH, RESIZE]);
+        f.vnodes.fail_with(Some(unauthorized));
+        assert_eq!(f.by_timestamp(V4).await, Some(RESIZE));
     }
 
     #[tokio::test]
