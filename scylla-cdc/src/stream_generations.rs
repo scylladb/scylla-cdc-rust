@@ -356,17 +356,16 @@ impl TabletsGenerationFetcher {
 #[async_trait]
 impl GenerationFetcher for TabletsGenerationFetcher {
     async fn fetch_all_generations(&self) -> anyhow::Result<Vec<GenerationTimestamp>> {
-        let mut query = self.get_all_stream_generations_query();
-        query.set_page_size(DEFAULT_PAGE_SIZE);
+        let query = self.get_all_stream_generations_query();
 
         let generations = self
             .session
-            .query_iter(query, (&self.keyspace_name, &self.table_name))
+            .query_unpaged(query, (&self.keyspace_name, &self.table_name))
             .await?
-            .rows_stream::<(GenerationTimestamp,)>()?
+            .into_rows_result()?
+            .rows::<(GenerationTimestamp,)>()?
             .map(|r| r.map(|(ts,)| ts))
-            .try_collect::<Vec<_>>()
-            .await?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(generations)
     }
