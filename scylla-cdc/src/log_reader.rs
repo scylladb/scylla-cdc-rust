@@ -81,6 +81,8 @@ struct CDCReaderWorker {
     end_timestamp_receiver: tokio::sync::watch::Receiver<CqlTimestamp>,
     consumer_factory: Arc<dyn ConsumerFactory>,
     config: CDCReaderConfig,
+    // The generation that an earlier run saved as the reader's progress.
+    resumed_generation: Option<GenerationTimestamp>,
     fetcher: Arc<dyn GenerationFetcher>,
     make_reader: ReaderFactory,
 }
@@ -96,12 +98,14 @@ impl CDCReaderWorker {
     /// If multiple errors were encountered, only the first one is returned and the following errors are logged at WARNING level.
     async fn run(&mut self) -> anyhow::Result<()> {
         let fetcher = Arc::clone(&self.fetcher);
+        let mut start_timestamp =
+            CqlTimestamp::from_duration_since_epoch(self.config.lower_timestamp);
+        if let Some(generation) = &self.resumed_generation {
+            start_timestamp = max(start_timestamp, generation.timestamp);
+        }
         let (mut generation_receiver, _future_handle) = fetcher
             .clone()
-            .fetch_generations_continuously(
-                CqlTimestamp::from_duration_since_epoch(self.config.lower_timestamp),
-                self.config.sleep_interval,
-            )
+            .fetch_generations_continuously(start_timestamp, self.config.sleep_interval)
             .await?;
 
         let mut stream_reader_tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
@@ -478,25 +482,20 @@ impl CDCLogReaderBuilder {
             tokio::sync::watch::channel(end_timestamp);
         let readers = vec![];
 
-        let mut start_timestamp = self.start_timestamp;
-        if self.should_load_progress
-            && let Some(generation) = self
-                .checkpoint_saver
+        let resumed_generation = if self.should_load_progress {
+            self.checkpoint_saver
                 .as_ref()
                 .ok_or_else(|| {
                     anyhow::anyhow!("checkpoint_saver is not set, while should_load is true")
                 })?
                 .load_last_generation()
                 .await?
-        {
-            start_timestamp = std::cmp::max(
-                generation.timestamp.to_duration_since_epoch(),
-                start_timestamp,
-            );
-        }
+        } else {
+            None
+        };
 
         let config = CDCReaderConfig {
-            lower_timestamp: start_timestamp,
+            lower_timestamp: self.start_timestamp,
             window_size: self.window_size,
             safety_interval: self.safety_interval,
             sleep_interval: self.sleep_interval,
@@ -519,6 +518,7 @@ impl CDCLogReaderBuilder {
             end_timestamp_receiver,
             consumer_factory,
             config,
+            resumed_generation,
             fetcher,
             make_reader,
         };
@@ -851,6 +851,20 @@ mod handover_tests {
 
     /// Runs a worker that starts reading at `from`.
     fn run_worker(vnode_generations: &[i64], table_stream_sets: &[i64], from: i64) -> Harness {
+        start_worker(vnode_generations, table_stream_sets, from, None)
+    }
+
+    /// Runs a worker that resumes from `saved`, the generation saved by an earlier run.
+    fn resume_worker(vnode_generations: &[i64], table_stream_sets: &[i64], saved: i64) -> Harness {
+        start_worker(vnode_generations, table_stream_sets, 0, Some(saved))
+    }
+
+    fn start_worker(
+        vnode_generations: &[i64],
+        table_stream_sets: &[i64],
+        from: i64,
+        saved: Option<i64>,
+    ) -> Harness {
         let vnodes = Arc::new(FakeFetcher::new(
             &vnode_generations
                 .iter()
@@ -888,11 +902,14 @@ mod handover_tests {
                 window_size: Duration::from_secs(60),
                 safety_interval: Duration::ZERO,
                 sleep_interval: Duration::from_millis(2),
-                should_load_progress: false,
+                should_load_progress: saved.is_some(),
                 should_save_progress: true,
                 checkpoint_saver: Some(saved_generations.clone()),
                 pause_between_saves: Duration::from_secs(60),
             },
+            resumed_generation: saved.map(|timestamp| GenerationTimestamp {
+                timestamp: CqlTimestamp(timestamp),
+            }),
             fetcher: Arc::new(HybridGenerationFetcher::new(
                 "ks.t".to_string(),
                 vnodes.clone(),
@@ -1102,10 +1119,9 @@ mod handover_tests {
         assert_epoch_stream_not_read(&events);
     }
 
-    // build() starts a reader that resumes from V2 at V2.
     #[tokio::test]
     async fn resume_before_the_switch_reads_the_rest_of_the_vnode_era() {
-        let h = run_worker(&[V1, V2], &[EPOCH, SWITCH], V2);
+        let h = resume_worker(&[V1, V2], &[EPOCH, SWITCH], V2);
         h.wait_for_readers_of(&tablet_stream_set(SWITCH)).await;
 
         let events = h.events();
@@ -1118,6 +1134,24 @@ mod handover_tests {
         );
         assert_epoch_stream_not_read(&events);
         assert_eq!(h.saved_generations(), [V2, SWITCH]);
+    }
+
+    #[tokio::test]
+    async fn resume_before_the_switch_is_written_hands_over_at_the_switch() {
+        let h = resume_worker(&[V1], &[EPOCH], V1);
+        h.wait_for_readers_of(&vnode_generation(V1)).await;
+        assert_started_first(&h.events(), &vnode_generation(V1), V1);
+
+        h.tablets
+            .set(&[tablet_stream_set(EPOCH), tablet_stream_set(SWITCH)]);
+        h.wait_for_readers_of(&tablet_stream_set(SWITCH)).await;
+        assert_handover(
+            &h.events(),
+            &vnode_generation(V1),
+            &tablet_stream_set(SWITCH),
+            SWITCH,
+        );
+        assert_eq!(h.saved_generations(), [V1, SWITCH]);
     }
 
     #[tokio::test]
@@ -1137,6 +1171,14 @@ mod handover_tests {
         let h = run_worker(&[V1, V3], &[SWITCH, RESIZE], RESIZE + 10);
         h.wait_for_readers_of(&tablet_stream_set(RESIZE)).await;
         assert_eq!(h.events().len(), 3, "{:#?}", h.events());
+        assert_eq!(h.vnodes.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn resume_after_the_switch_reads_tablet_streams_only() {
+        let h = resume_worker(&[V1, V3], &[EPOCH, SWITCH, RESIZE], RESIZE);
+        h.wait_for_readers_of(&tablet_stream_set(RESIZE)).await;
+        assert_started_first(&h.events(), &tablet_stream_set(RESIZE), RESIZE);
         assert_eq!(h.vnodes.calls(), 0);
     }
 
@@ -1160,6 +1202,26 @@ mod handover_tests {
         );
         assert_epoch_stream_not_read(&events);
         assert_eq!(h.saved_generations(), [V1, V3, SWITCH]);
+    }
+
+    // The last run saved V3, which a node lagging behind the switch let through.
+    #[tokio::test]
+    async fn resume_from_a_vnode_generation_after_the_switch_reads_from_the_switch() {
+        let h = resume_worker(&[V1, V3], &[EPOCH, SWITCH], V3);
+        h.wait_for_readers_of(&tablet_stream_set(SWITCH)).await;
+        assert_started_first(&h.events(), &tablet_stream_set(SWITCH), SWITCH);
+
+        let h = resume_worker(&[V1, V3], &[EPOCH], V3);
+        h.wait_for_readers_of(&vnode_generation(V3)).await;
+        h.tablets
+            .set(&[tablet_stream_set(EPOCH), tablet_stream_set(SWITCH)]);
+        h.wait_for_readers_of(&tablet_stream_set(SWITCH)).await;
+        assert_handover(
+            &h.events(),
+            &vnode_generation(V3),
+            &tablet_stream_set(SWITCH),
+            SWITCH,
+        );
     }
 
     #[tokio::test]
