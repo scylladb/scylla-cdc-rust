@@ -972,6 +972,709 @@ pub fn get_generation_fetcher(
     ))
 }
 
+/// In-memory generations, standing in for the vnode-based generations or for a table's
+/// tablet stream sets in tests that run without a server.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::collections::BTreeMap;
+    use std::ops::Bound;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use futures::FutureExt;
+    use scylla::errors::DbError;
+    use scylla::errors::ExecutionError;
+    use scylla::errors::RequestAttemptError;
+    use scylla::value::CqlTimestamp;
+
+    use super::GenerationFetcher;
+    use super::UsesTablets;
+    use crate::cdc_types::GenerationTimestamp;
+    use crate::cdc_types::StreamID;
+
+    pub(crate) type StreamSet = (i64, Vec<Vec<StreamID>>);
+
+    #[derive(Default)]
+    pub(crate) struct FakeFetcher {
+        generations: Mutex<BTreeMap<i64, Vec<Vec<StreamID>>>>,
+        error: Mutex<Option<fn() -> anyhow::Error>>,
+        on_call: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeFetcher {
+        pub(crate) fn new(generations: &[StreamSet]) -> FakeFetcher {
+            let fetcher = FakeFetcher::default();
+            fetcher.set(generations);
+            fetcher
+        }
+
+        /// Replaces all generations.
+        pub(crate) fn set(&self, generations: &[StreamSet]) {
+            *self.generations.lock().unwrap() = generations.iter().cloned().collect();
+        }
+
+        pub(crate) fn add(&self, (timestamp, streams): StreamSet) {
+            self.generations.lock().unwrap().insert(timestamp, streams);
+        }
+
+        /// Makes every call fail with the given error, or succeed again.
+        pub(crate) fn fail_with(&self, error: Option<fn() -> anyhow::Error>) {
+            *self.error.lock().unwrap() = error;
+        }
+
+        /// Runs `hook` at every call, before answering it.
+        pub(crate) fn on_call(&self, hook: impl Fn() + Send + Sync + 'static) {
+            *self.on_call.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        /// The number of calls so far.
+        pub(crate) fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn answer<T>(
+            &self,
+            f: impl FnOnce(&BTreeMap<i64, Vec<Vec<StreamID>>>) -> T,
+        ) -> anyhow::Result<T> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &*self.on_call.lock().unwrap() {
+                hook();
+            }
+            if let Some(error) = *self.error.lock().unwrap() {
+                return Err(error());
+            }
+            Ok(f(&self.generations.lock().unwrap()))
+        }
+    }
+
+    fn generation(timestamp: &i64) -> GenerationTimestamp {
+        GenerationTimestamp {
+            timestamp: CqlTimestamp(*timestamp),
+        }
+    }
+
+    #[async_trait]
+    impl GenerationFetcher for FakeFetcher {
+        async fn fetch_all_generations(&self) -> anyhow::Result<Vec<GenerationTimestamp>> {
+            self.answer(|generations| generations.keys().rev().map(generation).collect())
+        }
+
+        async fn fetch_generation_by_timestamp(
+            &self,
+            time: &CqlTimestamp,
+        ) -> anyhow::Result<Option<GenerationTimestamp>> {
+            self.answer(|generations| {
+                generations
+                    .range(..=time.0)
+                    .next_back()
+                    .map(|(t, _)| generation(t))
+            })
+        }
+
+        async fn fetch_next_generation(
+            &self,
+            current: &GenerationTimestamp,
+        ) -> anyhow::Result<Option<GenerationTimestamp>> {
+            self.answer(|generations| {
+                generations
+                    .range((Bound::Excluded(current.timestamp.0), Bound::Unbounded))
+                    .next()
+                    .map(|(t, _)| generation(t))
+            })
+        }
+
+        async fn fetch_stream_ids(
+            &self,
+            current: &GenerationTimestamp,
+        ) -> anyhow::Result<Vec<Vec<StreamID>>> {
+            self.answer(|generations| {
+                generations
+                    .get(&current.timestamp.0)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        }
+    }
+
+    /// Answers whether the keyspace uses tablets from `uses_tablets`.
+    pub(crate) fn keyspace_uses(uses_tablets: &Arc<AtomicBool>) -> UsesTablets {
+        let uses_tablets = Arc::clone(uses_tablets);
+        Box::new(move || {
+            let answer = uses_tablets.load(Ordering::SeqCst);
+            async move { Ok(answer) }.boxed()
+        })
+    }
+
+    /// What a server without `system.cdc_timestamps` answers.
+    pub(crate) fn unconfigured_table() -> anyhow::Error {
+        anyhow::Error::new(ExecutionError::LastAttemptError(
+            RequestAttemptError::DbError(
+                DbError::Invalid,
+                "unconfigured table cdc_timestamps".to_string(),
+            ),
+        ))
+    }
+
+    /// What a role without SELECT on `system.cdc_timestamps` gets.
+    pub(crate) fn unauthorized() -> anyhow::Error {
+        anyhow::Error::new(ExecutionError::LastAttemptError(
+            RequestAttemptError::DbError(
+                DbError::Unauthorized,
+                "User u has no SELECT permission on <table system.cdc_timestamps> or any of its parents".to_string(),
+            ),
+        ))
+    }
+
+    pub(crate) fn timeout() -> anyhow::Error {
+        anyhow::Error::new(ExecutionError::RequestTimeout(Duration::from_secs(10)))
+    }
+
+    pub(crate) fn stream(id: u8) -> StreamID {
+        StreamID::new(vec![id; 16])
+    }
+
+    /// The vnode streams set of a migrated table: listed at the epoch, never contains data.
+    pub(crate) const EPOCH: i64 = 0;
+    // A vnode-based generation in force before the migration.
+    pub(crate) const V1: i64 = 1_000;
+    // A vnode-based generation created after the finalization, before the switch.
+    pub(crate) const V2: i64 = 3_000;
+    pub(crate) const SWITCH: i64 = 5_000;
+    // A vnode-based generation created after the switch, by another keyspace's topology change.
+    pub(crate) const V3: i64 = 6_000;
+    // The table's stream set after a tablet resize.
+    pub(crate) const RESIZE: i64 = 7_000;
+
+    /// A vnode-based generation; each group of streams is read by one reader.
+    pub(crate) fn vnode_generation(timestamp: i64) -> StreamSet {
+        let groups: &[&[u8]] = match timestamp {
+            V1 => &[&[0x11, 0x12], &[0x13]],
+            V2 => &[&[0x21], &[0x22, 0x23]],
+            V3 => &[&[0x31, 0x32]],
+            _ => unreachable!("no vnode-based generation at {timestamp}"),
+        };
+        let groups = groups
+            .iter()
+            .map(|ids| ids.iter().copied().map(stream).collect())
+            .collect();
+        (timestamp, groups)
+    }
+
+    /// A stream set of the table; each stream is read by its own reader.
+    pub(crate) fn tablet_stream_set(timestamp: i64) -> StreamSet {
+        let ids: &[u8] = match timestamp {
+            EPOCH => &[0xee],
+            SWITCH => &[0x51, 0x52],
+            RESIZE => &[0x71, 0x72, 0x73],
+            _ => unreachable!("no stream set at {timestamp}"),
+        };
+        (timestamp, ids.iter().map(|id| vec![stream(*id)]).collect())
+    }
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use scylla::value::CqlTimestamp;
+
+    use super::fake::*;
+    use super::*;
+
+    fn at(timestamp: i64) -> GenerationTimestamp {
+        GenerationTimestamp {
+            timestamp: CqlTimestamp(timestamp),
+        }
+    }
+
+    struct Fixture {
+        vnodes: Arc<FakeFetcher>,
+        tablets: Arc<FakeFetcher>,
+        uses_tablets: Arc<AtomicBool>,
+        // Times the keyspace's use of tablets was asked.
+        asked: Arc<AtomicUsize>,
+        hybrid: Arc<HybridGenerationFetcher>,
+    }
+
+    fn fixture(vnode_generations: &[i64], table_stream_sets: &[i64]) -> Fixture {
+        let vnodes = Arc::new(FakeFetcher::new(
+            &vnode_generations
+                .iter()
+                .map(|t| vnode_generation(*t))
+                .collect::<Vec<_>>(),
+        ));
+        let tablets = Arc::new(FakeFetcher::new(
+            &table_stream_sets
+                .iter()
+                .map(|t| tablet_stream_set(*t))
+                .collect::<Vec<_>>(),
+        ));
+        let uses_tablets = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answer = keyspace_uses(&uses_tablets);
+        let counter = Arc::clone(&asked);
+        let hybrid = Arc::new(HybridGenerationFetcher::new(
+            "ks.t".to_string(),
+            vnodes.clone(),
+            tablets.clone(),
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                answer()
+            }),
+        ));
+        Fixture {
+            vnodes,
+            tablets,
+            uses_tablets,
+            asked,
+            hybrid,
+        }
+    }
+
+    impl Fixture {
+        fn list(&self, table_stream_sets: &[i64]) {
+            self.tablets.set(
+                &table_stream_sets
+                    .iter()
+                    .map(|t| tablet_stream_set(*t))
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        async fn by_timestamp(&self, timestamp: i64) -> Option<i64> {
+            self.hybrid
+                .fetch_generation_by_timestamp(&CqlTimestamp(timestamp))
+                .await
+                .unwrap()
+                .map(|g| g.timestamp.0)
+        }
+
+        async fn next(&self, generation: i64) -> Option<i64> {
+            self.hybrid
+                .fetch_next_generation(&at(generation))
+                .await
+                .unwrap()
+                .map(|g| g.timestamp.0)
+        }
+
+        async fn streams(&self, generation: i64) -> Vec<Vec<StreamID>> {
+            self.hybrid.fetch_stream_ids(&at(generation)).await.unwrap()
+        }
+    }
+
+    #[test]
+    fn table_lookup_only_moves_forward() {
+        use TableStreams::*;
+        let (s, f) = (CqlTimestamp(SWITCH), CqlTimestamp(RESIZE));
+        let cases = [
+            (Unknown, Unlisted, Unlisted),
+            (Unknown, EpochOnly, EpochOnly),
+            (Unknown, Switched(s), Switched(s)),
+            (Unknown, Native(f), Native(f)),
+            (Unlisted, Unlisted, Unlisted),
+            (Unlisted, EpochOnly, EpochOnly),
+            (Unlisted, Switched(s), Switched(s)),
+            (Unlisted, Native(f), Switched(f)),
+            (EpochOnly, Unlisted, EpochOnly),
+            (EpochOnly, EpochOnly, EpochOnly),
+            (EpochOnly, Switched(s), Switched(s)),
+            (EpochOnly, Native(f), Switched(f)),
+            (Switched(s), Unlisted, Switched(s)),
+            (Switched(s), EpochOnly, Switched(s)),
+            (Switched(s), Native(f), Switched(s)),
+            (Native(f), Unlisted, Native(f)),
+            (Native(f), EpochOnly, Native(f)),
+            (Unknown, Unknown, Unknown),
+            (Unlisted, Unknown, Unlisted),
+            (EpochOnly, Unknown, EpochOnly),
+            (Switched(s), Unknown, Switched(s)),
+            (Native(f), Unknown, Native(f)),
+        ];
+        for (before, seen, after) in cases {
+            assert_eq!(before.merge(seen), after, "{before:?} + {seen:?}");
+        }
+
+        assert_eq!(TableStreams::from_lookup(&[]), Unlisted);
+        assert_eq!(TableStreams::from_lookup(&[at(EPOCH)]), EpochOnly);
+        assert_eq!(
+            TableStreams::from_lookup(&[at(EPOCH), at(SWITCH), at(RESIZE)]),
+            Switched(s)
+        );
+        assert_eq!(TableStreams::from_lookup(&[at(RESIZE)]), Native(f));
+    }
+
+    #[tokio::test]
+    async fn unlisted_table_is_read_from_vnode_generations() {
+        let f = fixture(&[V1, V2], &[]);
+
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.streams(V1).await, vnode_generation(V1).1);
+        assert_eq!(f.next(V1).await, Some(V2));
+        assert_eq!(f.streams(V2).await, vnode_generation(V2).1);
+        assert_eq!(f.next(V2).await, None);
+    }
+
+    // The node asked lags behind the creation of the table.
+    #[tokio::test]
+    async fn unlisted_table_of_a_tablets_keyspace_waits_to_be_listed() {
+        let f = fixture(&[V1], &[]);
+        f.uses_tablets.store(true, Ordering::SeqCst);
+
+        let time = CqlTimestamp(RESIZE + 1);
+        assert!(f.hybrid.fetch_generation_by_timestamp(&time).await.is_err());
+        assert!(f.hybrid.fetch_all_generations().await.unwrap().is_empty());
+
+        f.list(&[RESIZE]);
+        assert_eq!(f.by_timestamp(RESIZE + 1).await, Some(RESIZE));
+        assert_eq!(f.streams(RESIZE).await, tablet_stream_set(RESIZE).1);
+        assert_eq!(f.vnodes.calls(), 0);
+    }
+
+    // The keyspace is migrated after the start, and the node asked lags behind the finalization.
+    #[tokio::test]
+    async fn unlisted_table_of_a_keyspace_on_vnodes_at_the_start_is_read_from_vnode_generations() {
+        let f = fixture(&[V1, V2], &[]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+
+        f.uses_tablets.store(true, Ordering::SeqCst);
+        assert_eq!(f.next(V1).await, Some(V2));
+        assert_eq!(f.next(V2).await, None);
+        assert_eq!(f.streams(V2).await, vnode_generation(V2).1);
+        assert_eq!(f.asked.load(Ordering::SeqCst), 1);
+    }
+
+    // A server that predates CDC on tablets, and a role without SELECT on system.cdc_timestamps.
+    #[tokio::test]
+    async fn rejected_lookup_of_a_vnodes_keyspace_is_read_from_vnode_generations() {
+        for rejection in [unconfigured_table, unauthorized] {
+            let f = fixture(&[V1, V2], &[]);
+            f.tablets.fail_with(Some(rejection));
+
+            assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+            assert_eq!(f.next(V1).await, Some(V2));
+            assert_eq!(f.next(V2).await, None);
+            assert_eq!(f.streams(V2).await, vnode_generation(V2).1);
+            let all = f.hybrid.fetch_all_generations().await.unwrap();
+            assert_eq!(all, [at(V2), at(V1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_lookup_of_a_tablets_keyspace_is_an_error() {
+        let f = fixture(&[V1], &[EPOCH, SWITCH]);
+        f.uses_tablets.store(true, Ordering::SeqCst);
+        f.tablets.fail_with(Some(unauthorized));
+
+        let time = CqlTimestamp(V1 + 1);
+        assert!(f.hybrid.fetch_generation_by_timestamp(&time).await.is_err());
+        assert!(f.hybrid.fetch_all_generations().await.is_err());
+        assert_eq!(f.vnodes.calls(), 0);
+    }
+
+    // The keyspace is migrated while its reader's role can't read system.cdc_timestamps.
+    #[tokio::test]
+    async fn unauthorized_reader_waits_at_the_migration_for_the_grant() {
+        let f = fixture(&[V1], &[EPOCH, SWITCH, RESIZE]);
+        f.tablets.fail_with(Some(unauthorized));
+        assert_eq!(f.by_timestamp(RESIZE + 1).await, Some(V1));
+
+        f.uses_tablets.store(true, Ordering::SeqCst);
+        assert!(f.hybrid.fetch_next_generation(&at(V1)).await.is_err());
+
+        f.tablets.fail_with(None);
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+    }
+
+    #[tokio::test]
+    async fn transient_lookup_failure_is_an_error() {
+        let f = fixture(&[V1], &[EPOCH, SWITCH]);
+        f.tablets.fail_with(Some(timeout));
+
+        let result = f
+            .hybrid
+            .fetch_generation_by_timestamp(&CqlTimestamp(SWITCH + 1))
+            .await;
+        assert!(result.is_err());
+
+        f.tablets.fail_with(None);
+        assert_eq!(f.by_timestamp(SWITCH + 1).await, Some(SWITCH));
+    }
+
+    #[tokio::test]
+    async fn epoch_alone_keeps_reading_vnode_generations() {
+        let f = fixture(&[V1], &[EPOCH]);
+
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.streams(V1).await, vnode_generation(V1).1);
+        for _ in 0..3 {
+            let lookups = f.tablets.calls();
+            assert_eq!(f.next(V1).await, None);
+            assert!(
+                f.tablets.calls() > lookups,
+                "each poll looks for the switch"
+            );
+        }
+
+        f.vnodes.add(vnode_generation(V2));
+        assert_eq!(f.next(V1).await, Some(V2));
+        assert_eq!(f.next(V2).await, None);
+
+        f.list(&[EPOCH, SWITCH]);
+        assert_eq!(f.next(V2).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+    }
+
+    #[tokio::test]
+    async fn switch_ends_the_vnode_generation_in_force() {
+        let f = fixture(&[V1, V3], &[EPOCH, SWITCH, RESIZE]);
+
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.streams(V1).await, vnode_generation(V1).1);
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+        assert_eq!(f.streams(RESIZE).await, tablet_stream_set(RESIZE).1);
+        assert_eq!(f.next(RESIZE).await, None);
+        let listed: Vec<_> = f.hybrid.state().streams.keys().cloned().collect();
+        assert_eq!(listed, [at(RESIZE)]);
+    }
+
+    #[tokio::test]
+    async fn vnode_generation_before_the_switch_is_followed_until_it() {
+        let f = fixture(&[V1, V2, V3], &[EPOCH, SWITCH]);
+
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.next(V1).await, Some(V2));
+        assert_eq!(f.streams(V2).await, vnode_generation(V2).1);
+        assert_eq!(f.next(V2).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+        assert_eq!(f.next(SWITCH).await, None);
+    }
+
+    #[tokio::test]
+    async fn start_from_the_switch_on_reads_tablet_streams_only() {
+        let f = fixture(&[V1, V3], &[EPOCH, SWITCH, RESIZE]);
+
+        assert_eq!(f.by_timestamp(SWITCH).await, Some(SWITCH));
+        assert_eq!(f.by_timestamp(V3).await, Some(SWITCH));
+        assert_eq!(f.by_timestamp(RESIZE + 1).await, Some(RESIZE));
+        assert_eq!(f.streams(RESIZE).await, tablet_stream_set(RESIZE).1);
+        assert_eq!(f.next(RESIZE).await, None);
+        assert_eq!(f.vnodes.calls(), 0);
+    }
+
+    // The stream GC dropped the epoch, or the table never used vnodes.
+    #[tokio::test]
+    async fn table_without_the_epoch_is_read_from_tablet_streams_only() {
+        let f = fixture(&[V1, V3], &[SWITCH, RESIZE]);
+
+        assert_eq!(f.by_timestamp(SWITCH + 1).await, Some(SWITCH));
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+        assert_eq!(f.streams(RESIZE).await, tablet_stream_set(RESIZE).1);
+        assert_eq!(f.by_timestamp(V1).await, None);
+        let all = f.hybrid.fetch_all_generations().await.unwrap();
+        assert_eq!(all, [at(RESIZE), at(SWITCH)]);
+        assert_eq!(f.vnodes.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn epoch_dropped_while_running_keeps_the_switch() {
+        let f = fixture(&[V1, V3], &[EPOCH, SWITCH]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+
+        f.list(&[SWITCH, RESIZE]);
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.by_timestamp(V3).await, Some(SWITCH));
+    }
+
+    #[tokio::test]
+    async fn resume_before_the_switch_reads_the_vnode_era() {
+        let f = fixture(&[V1, V2], &[EPOCH, SWITCH]);
+        let saved = V2;
+
+        let tablets_only = f
+            .tablets
+            .fetch_generation_by_timestamp(&CqlTimestamp(saved))
+            .await
+            .unwrap();
+        assert_eq!(tablets_only, Some(at(EPOCH)));
+
+        assert_eq!(f.by_timestamp(saved).await, Some(V2));
+        assert_eq!(f.streams(V2).await, vnode_generation(V2).1);
+        assert_eq!(f.next(V2).await, Some(SWITCH));
+    }
+
+    #[tokio::test]
+    async fn lookup_of_a_lagging_node_does_not_move_back() {
+        let f = fixture(&[V1, V3], &[EPOCH, SWITCH]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+
+        for lagging in [&[EPOCH][..], &[]] {
+            f.list(lagging);
+            assert_eq!(f.by_timestamp(V3).await, Some(SWITCH));
+            assert_eq!(f.next(V1).await, Some(SWITCH));
+            assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+        }
+        assert_eq!(f.vnodes.calls(), 4, "V1 by timestamp, then its next thrice");
+    }
+
+    #[tokio::test]
+    async fn switch_is_handed_out_once_its_streams_are_listed() {
+        let f = fixture(&[V1], &[EPOCH]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+
+        f.tablets.set(&[tablet_stream_set(EPOCH), (SWITCH, vec![])]);
+        assert_eq!(f.next(V1).await, None);
+        let time = CqlTimestamp(SWITCH + 1);
+        assert!(f.hybrid.fetch_generation_by_timestamp(&time).await.is_err());
+
+        f.list(&[EPOCH, SWITCH]);
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+        f.list(&[EPOCH]);
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+    }
+
+    #[tokio::test]
+    async fn first_stream_set_is_handed_out_once_its_streams_are_listed() {
+        let f = fixture(&[], &[]);
+        f.tablets.set(&[(RESIZE, vec![])]);
+        let hybrid = Arc::clone(&f.hybrid);
+        let first =
+            tokio::spawn(
+                async move { hybrid.get_latest_generation(Duration::from_millis(1)).await },
+            );
+
+        let calls = f.tablets.calls();
+        while f.tablets.calls() < calls + 10 && !first.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!first.is_finished());
+        f.list(&[RESIZE]);
+        assert_eq!(first.await.unwrap(), at(RESIZE));
+        assert_eq!(f.streams(RESIZE).await, tablet_stream_set(RESIZE).1);
+    }
+
+    // The reader lags behind by more than the CDC TTL.
+    #[tokio::test]
+    async fn stream_set_dropped_by_the_gc_is_handed_out_without_streams() {
+        let f = fixture(&[V1, V3], &[EPOCH, SWITCH]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+
+        f.list(&[RESIZE]);
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+        assert!(f.streams(SWITCH).await.is_empty());
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+    }
+
+    // V2 is published after the poll fetches the vnode-based generations, before its lookup lists the switch.
+    #[tokio::test]
+    async fn vnode_generation_published_as_the_switch_is_listed_is_read_first() {
+        let f = fixture(&[V1], &[EPOCH]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+
+        f.list(&[EPOCH, SWITCH]);
+        let vnodes = Arc::clone(&f.vnodes);
+        f.tablets.on_call(move || vnodes.add(vnode_generation(V2)));
+        assert_eq!(f.next(V1).await, Some(V2));
+        assert_eq!(f.next(V2).await, Some(SWITCH));
+    }
+
+    // A node lagging behind the switch let V3, after the switch, through before the switch was listed.
+    #[tokio::test]
+    async fn vnode_generation_after_an_unlisted_switch_hands_over_at_the_switch() {
+        let f = fixture(&[V1, V3], &[EPOCH]);
+
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.next(V1).await, Some(V3));
+
+        f.list(&[EPOCH, SWITCH, RESIZE]);
+        assert_eq!(f.next(V3).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+        assert_eq!(f.streams(V3).await, vnode_generation(V3).1);
+        assert_eq!(f.next(V3).await, Some(SWITCH));
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+    }
+
+    // The switch is handed out before the worker reads V3, and the node asked next doesn't list its streams.
+    #[tokio::test]
+    async fn switch_streams_are_kept_while_a_later_vnode_generation_is_read() {
+        let f = fixture(&[V1, V3], &[EPOCH]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+        assert_eq!(f.next(V1).await, Some(V3));
+
+        f.list(&[EPOCH, SWITCH]);
+        assert_eq!(f.next(V3).await, Some(SWITCH));
+        assert_eq!(f.streams(V3).await, vnode_generation(V3).1);
+        f.list(&[EPOCH]);
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+    }
+
+    #[tokio::test]
+    async fn missed_epoch_hands_over_at_the_first_stream_set() {
+        let f = fixture(&[V1, V3], &[]);
+        assert_eq!(f.by_timestamp(V1 + 1).await, Some(V1));
+
+        f.list(&[SWITCH, RESIZE]);
+        assert_eq!(f.next(V1).await, Some(SWITCH));
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+        assert_eq!(f.next(SWITCH).await, Some(RESIZE));
+    }
+
+    #[tokio::test]
+    async fn all_generations_are_one_timeline() {
+        let f = fixture(&[V1, V2, V3], &[EPOCH, SWITCH, RESIZE]);
+
+        let all = f.hybrid.fetch_all_generations().await.unwrap();
+        assert_eq!(all, [at(RESIZE), at(SWITCH), at(V2), at(V1)]);
+        let first = f
+            .hybrid
+            .get_latest_generation(Duration::from_millis(1))
+            .await;
+        assert_eq!(first, at(V1));
+        assert_eq!(f.streams(V1).await, vnode_generation(V1).1);
+        assert_eq!(f.streams(SWITCH).await, tablet_stream_set(SWITCH).1);
+    }
+
+    #[tokio::test]
+    async fn running_reader_sees_the_epoch_and_then_the_switch() {
+        let f = fixture(&[V1], &[]);
+        let (mut generations, _handle) = f
+            .hybrid
+            .clone()
+            .fetch_generations_continuously(CqlTimestamp(V1 + 1), Duration::from_millis(1))
+            .await
+            .unwrap();
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_millis(200), generations.recv())
+                .await
+                .ok()
+                .flatten()
+        };
+
+        assert_eq!(next().await, Some(at(V1)));
+        f.list(&[EPOCH]);
+        assert_eq!(next().await, None);
+        f.list(&[EPOCH, SWITCH]);
+        assert_eq!(next().await, Some(at(SWITCH)));
+        f.list(&[EPOCH, SWITCH, RESIZE]);
+        assert_eq!(next().await, Some(at(RESIZE)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
