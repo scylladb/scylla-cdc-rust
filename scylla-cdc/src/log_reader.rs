@@ -27,10 +27,13 @@ use tracing::warn;
 
 use crate::cdc_types::CqlTimestampExt;
 use crate::cdc_types::GenerationTimestamp;
+use crate::cdc_types::StreamID;
 use crate::checkpoints::CDCCheckpointSaver;
 use crate::consumer::ConsumerFactory;
+use crate::stream_generations::GenerationFetcher;
 use crate::stream_generations::get_generation_fetcher;
 use crate::stream_reader::CDCReaderConfig;
+use crate::stream_reader::StreamGroupReader;
 use crate::stream_reader::StreamReader;
 use scylla::value::CqlTimestamp;
 
@@ -66,15 +69,20 @@ impl CDCLogReader {
     }
 }
 
+/// Creates the reader of one group of streams of a generation.
+type ReaderFactory =
+    Box<dyn Fn(Vec<StreamID>, CDCReaderConfig) -> Arc<dyn StreamGroupReader> + Send + Sync>;
+
 struct CDCReaderWorker {
-    session: Arc<Session>,
     keyspace: String,
     table_name: String,
     end_timestamp: CqlTimestamp,
-    readers: Vec<Arc<StreamReader>>,
+    readers: Vec<Arc<dyn StreamGroupReader>>,
     end_timestamp_receiver: tokio::sync::watch::Receiver<CqlTimestamp>,
     consumer_factory: Arc<dyn ConsumerFactory>,
     config: CDCReaderConfig,
+    fetcher: Arc<dyn GenerationFetcher>,
+    make_reader: ReaderFactory,
 }
 
 impl CDCReaderWorker {
@@ -87,7 +95,7 @@ impl CDCReaderWorker {
     /// After encountering first errors, all stream readers are gracefully stopped.
     /// If multiple errors were encountered, only the first one is returned and the following errors are logged at WARNING level.
     async fn run(&mut self) -> anyhow::Result<()> {
-        let fetcher = get_generation_fetcher(&self.session, &self.keyspace, &self.table_name);
+        let fetcher = Arc::clone(&self.fetcher);
         let (mut generation_receiver, _future_handle) = fetcher
             .clone()
             .fetch_generations_continuously(
@@ -177,13 +185,7 @@ impl CDCReaderWorker {
                     .fetch_stream_ids(&generation)
                     .await?
                     .into_iter()
-                    .map(|stream_ids| {
-                        Arc::new(StreamReader::new(
-                            &self.session,
-                            stream_ids,
-                            reader_config.clone(),
-                        ))
-                    })
+                    .map(|stream_ids| (self.make_reader)(stream_ids, reader_config.clone()))
                     .collect();
 
                 self.set_upper_timestamp(self.end_timestamp).await;
@@ -504,8 +506,12 @@ impl CDCLogReaderBuilder {
             pause_between_saves: self.pause_between_saves,
         };
 
+        let fetcher = get_generation_fetcher(&session, &keyspace, &table_name);
+        let make_reader: ReaderFactory = Box::new(move |stream_ids, config| {
+            Arc::new(StreamReader::new(&session, stream_ids, config))
+        });
+
         let mut cdc_reader_worker = CDCReaderWorker {
-            session,
             keyspace,
             table_name,
             end_timestamp: CqlTimestamp::from_duration_since_epoch(self.end_timestamp),
@@ -513,6 +519,8 @@ impl CDCLogReaderBuilder {
             end_timestamp_receiver,
             consumer_factory,
             config,
+            fetcher,
+            make_reader,
         };
 
         let (fut, handle) = async move { cdc_reader_worker.run().await }.remote_handle();
