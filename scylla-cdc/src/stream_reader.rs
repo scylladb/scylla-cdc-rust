@@ -95,6 +95,11 @@ impl StreamSession for Session {
 ///     (Overloaded / RateLimitReached / Unavailable / ...)
 ///   - driver side problems that will likely be solved in the near future
 ///     (UnableToAllocStreamId)
+///
+/// A library user can use a newer driver than the one that this code names.
+/// An error variant of a newer driver is not known to be transient, so the
+/// caller returns it. A retry would be unsafe, because the caller retries
+/// a transient error with no limit.
 fn is_transient_error(error: &ExecutionError) -> bool {
     #[deny(clippy::wildcard_enum_match_arm)]
     match error {
@@ -125,7 +130,7 @@ fn is_transient_error(error: &ExecutionError) -> bool {
                 | DbError::ServerError
                 | DbError::ProtocolError
                 | DbError::Other(_) => false,
-                _ => unreachable!(),
+                _ => false,
             },
             RequestAttemptError::SerializationError(_)
             | RequestAttemptError::CqlRequestSerialization(_)
@@ -136,13 +141,13 @@ fn is_transient_error(error: &ExecutionError) -> bool {
             | RequestAttemptError::RepreparedIdChanged { .. }
             | RequestAttemptError::RepreparedIdMissingInBatch
             | RequestAttemptError::NonfinishedPagingState => false,
-            _ => unreachable!(),
+            _ => false,
         },
         #[deny(clippy::wildcard_enum_match_arm)]
         ExecutionError::ConnectionPoolError(error) => match error {
             ConnectionPoolError::NodeDisabledByHostFilter => false,
             ConnectionPoolError::Broken { .. } | ConnectionPoolError::Initializing => true,
-            _ => unreachable!(),
+            _ => false,
         },
         ExecutionError::BadQuery(_)
         | ExecutionError::EmptyPlan
@@ -150,7 +155,7 @@ fn is_transient_error(error: &ExecutionError) -> bool {
         | ExecutionError::UseKeyspaceError(_)
         | ExecutionError::SchemaAgreementError(_)
         | ExecutionError::MetadataError(_) => false,
-        _ => unreachable!(),
+        _ => false,
     }
 }
 
