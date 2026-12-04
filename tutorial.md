@@ -164,6 +164,24 @@ Hello, scylla-cdc!
 The application printed one line for each CDC log consumed.
 Now we can proceed and see how to use `CDCRow` struct to process the data.
 
+### Permissions
+
+If the session's user isn't a superuser, it needs the `SELECT` permission
+on the CDC log table (`ks.t_scylla_cdc_log` in our case)
+and on the tables that describe its streams:
+
+- `system_distributed.cdc_generation_timestamps` and `system_distributed.cdc_streams_descriptions_v2`
+for a keyspace that uses vnodes,
+- `system.cdc_timestamps` and `system.cdc_streams` for a keyspace that uses tablets.
+
+A table of a keyspace migrated from vnodes to tablets needs both:
+its changes until the switch to the tablet streams, shortly after the migration,
+are in the streams described by the first two tables, later ones in those described by the last two.
+A reader of a keyspace that uses vnodes works without access to the last two tables,
+but once the keyspace is migrated to tablets, it needs them too:
+until it's granted access, it reads no changes after the switch,
+and a reader started after the migration reads none at all.
+
 ## Using CDCRow
 
 Having learned how to run the log reader, we can finally create the main logic of our application.

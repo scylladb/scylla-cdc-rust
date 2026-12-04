@@ -154,6 +154,35 @@ fn is_transient_error(error: &ExecutionError) -> bool {
     }
 }
 
+/// What the log reader's worker needs from the reader of a group of streams.
+#[async_trait]
+pub(crate) trait StreamGroupReader: Send + Sync {
+    async fn set_upper_timestamp(&self, ts: CqlTimestamp);
+
+    async fn fetch_cdc(
+        &self,
+        keyspace: String,
+        table_name: String,
+        consumer: Box<dyn Consumer>,
+    ) -> anyhow::Result<()>;
+}
+
+#[async_trait]
+impl StreamGroupReader for StreamReader {
+    async fn set_upper_timestamp(&self, ts: CqlTimestamp) {
+        StreamReader::set_upper_timestamp(self, ts).await
+    }
+
+    async fn fetch_cdc(
+        &self,
+        keyspace: String,
+        table_name: String,
+        consumer: Box<dyn Consumer>,
+    ) -> anyhow::Result<()> {
+        StreamReader::fetch_cdc(self, keyspace, table_name, consumer).await
+    }
+}
+
 /// A component responsible for reading data from one stream.
 /// For the description of the reading algorithm,
 /// please see the documentation of the [`log_reader`](crate::log_reader) module.
