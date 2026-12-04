@@ -101,14 +101,11 @@ impl StreamSession for Session {
 /// caller returns it. A retry would be unsafe, because the caller retries
 /// a transient error with no limit.
 fn is_transient_error(error: &ExecutionError) -> bool {
-    #[deny(clippy::wildcard_enum_match_arm)]
     match error {
         ExecutionError::RequestTimeout(_) => true,
-        #[deny(clippy::wildcard_enum_match_arm)]
         ExecutionError::LastAttemptError(error) => match error {
             RequestAttemptError::BrokenConnectionError(_)
             | RequestAttemptError::UnableToAllocStreamId => true,
-            #[deny(clippy::wildcard_enum_match_arm)]
             RequestAttemptError::DbError(db_error, _) => match db_error {
                 DbError::Unavailable { .. }
                 | DbError::ReadTimeout { .. }
@@ -147,7 +144,6 @@ fn is_transient_error(error: &ExecutionError) -> bool {
             // bound rises, `scripts/check-nightly-lints.sh` fails until it is named.
             _ => false,
         },
-        #[deny(clippy::wildcard_enum_match_arm)]
         ExecutionError::ConnectionPoolError(error) => match error {
             ConnectionPoolError::NodeDisabledByHostFilter => false,
             ConnectionPoolError::Broken { .. } | ConnectionPoolError::Initializing => true,
