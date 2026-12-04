@@ -33,6 +33,8 @@ struct UnknownTypeError {
 /// The CDC log gives the index as a `timeuuid`, but the bind marker of this
 /// function has the type `uuid`, and the driver rejects a `timeuuid` value for it.
 /// So a `timeuuid` becomes a `uuid` with the same bytes. Other values stay unchanged.
+// Only a `timeuuid` needs a conversion, so this match needs only `Timeuuid`.
+#[cfg_attr(nightly_lints, allow(non_exhaustive_omitted_patterns))]
 fn list_index_as_uuid(index: &CqlValue) -> Cow<'_, CqlValue> {
     match index {
         CqlValue::Timeuuid(u) => Cow::Owned(CqlValue::Uuid((*u).into())),
