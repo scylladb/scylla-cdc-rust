@@ -29,6 +29,21 @@ The repository also contains two exemplary applications:
 - [Printer](scylla-cdc-printer): prints all changes from CDC log for a selected table.
 - [Replicator](scylla-cdc-replicator): replicates a table from one Scylla cluster to another by reading the CDC log.
 
+## Development
+
+`scripts/check-nightly-lints.sh` runs `cargo check` on a pinned nightly toolchain with the unstable rustc lint `non_exhaustive_omitted_patterns`.
+With this lint, a `match` that names a variant of a `#[non_exhaustive]` enum of another crate, for example of the Rust Driver, must name every known variant of that enum.
+Stable builds, clippy and tests do not need nightly.
+
+The check uses the lowest versions that `Cargo.toml` allows for the direct dependencies, for example the `scylla` bound.
+A user of scylla-cdc can resolve a newer driver, but the code can name only the variants of the bound, because a newer name does not compile with an older driver.
+So a new driver release does not make the check fail.
+When you raise the `scylla` bound, the check fails at each `match` that hides a variant of the new driver, until the code names the variant.
+
+The lint checks only a `match` expression, and only if the match names at least one variant of the enum.
+For example, it does not check a match whose only error arm is `Err(_)` or `Err(e)`.
+It also does not check `matches!(…)`, `if let`, `while let` or `let … else`.
+
 ## Contact
 
 Use the GitHub Issues to report bugs or errors.
