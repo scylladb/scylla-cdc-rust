@@ -82,6 +82,7 @@ pub struct TableBackedCheckpointSaver {
     session: Arc<Session>,
     checkpoint_table: String,
     make_checkpoint_stmt: PreparedStatement,
+    make_generation_stmt: PreparedStatement,
 }
 
 /// Default Time To Live of a checkpoint: 7 days.
@@ -237,34 +238,45 @@ impl TableBackedCheckpointSaverBuilder {
         })?;
 
         let checkpoint_table = qualified_table_name(&keyspace, &table_name);
-        let ttl = self.ttl;
 
         if self.create_table {
             TableBackedCheckpointSaver::create_checkpoints_table(&session, &checkpoint_table)
                 .await?;
         }
 
-        let make_checkpoint_stmt = session
-            .prepare(format!(
-                "UPDATE {checkpoint_table} USING TTL {ttl}
-                SET generation = ?, time = ?
-                WHERE stream_id = ?"
-            ))
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to prepare the checkpoint statement, \
-                    make sure that the table {checkpoint_table} exists with the expected schema:\n{}",
-                    get_checkpoint_table_schema(&checkpoint_table)
-                )
-            })?;
+        let make_checkpoint_stmt =
+            prepare_checkpoint_statement(&session, &checkpoint_table, self.ttl).await?;
+        let make_generation_stmt =
+            prepare_checkpoint_statement(&session, &checkpoint_table, 0).await?;
 
         Ok(TableBackedCheckpointSaver {
             session,
             checkpoint_table,
             make_checkpoint_stmt,
+            make_generation_stmt,
         })
     }
+}
+
+async fn prepare_checkpoint_statement(
+    session: &Session,
+    checkpoint_table: &str,
+    ttl: i64,
+) -> anyhow::Result<PreparedStatement> {
+    session
+        .prepare(format!(
+            "UPDATE {checkpoint_table} USING TTL {ttl}
+            SET generation = ?, time = ?
+            WHERE stream_id = ?"
+        ))
+        .await
+        .with_context(|| {
+            format!(
+                "failed to prepare the checkpoint statement, \
+                make sure that the table {checkpoint_table} exists with the expected schema:\n{}",
+                get_checkpoint_table_schema(checkpoint_table)
+            )
+        })
 }
 
 /// Create a [`TableBackedCheckpointSaverBuilder`] with default configuration,
@@ -318,7 +330,7 @@ impl CDCCheckpointSaver for TableBackedCheckpointSaver {
 
         self.session
             .execute_unpaged(
-                &self.make_checkpoint_stmt,
+                &self.make_generation_stmt,
                 (generation, dummy_timestamp, marked_stream_id),
             )
             .await?;
@@ -389,6 +401,35 @@ mod tests {
 
         let cp_saver = Arc::new(
             TableBackedCheckpointSaver::new(session.clone(), &ks, &table_name, DEFAULT_TTL)
+                .await
+                .unwrap(),
+        );
+
+        (session, table_name, cp_saver)
+    }
+
+    async fn setup_with_table_ttl(
+        checkpoint_ttl: i64,
+        table_ttl: i64,
+    ) -> (Arc<Session>, String, Arc<TableBackedCheckpointSaver>) {
+        let (session, ks) = prepare_db(&[], 1, false).await.unwrap();
+        let table_name = unique_name();
+        let schema = format!(
+            "{} WITH default_time_to_live = {table_ttl}",
+            TableBackedCheckpointSaver::table_schema_cql(&ks, &table_name)
+        );
+
+        session.query_unpaged(schema, ()).await.unwrap();
+        session.await_schema_agreement().await.unwrap();
+
+        let cp_saver = Arc::new(
+            TableBackedCheckpointSaver::builder()
+                .session(session.clone())
+                .keyspace(&ks)
+                .table_name(&table_name)
+                .ttl(checkpoint_ttl)
+                .create_table(false)
+                .build()
                 .await
                 .unwrap(),
         );
@@ -480,6 +521,41 @@ mod tests {
         assert_eq!(
             cp_saver.load_last_generation().await.unwrap().unwrap(),
             generation
+        );
+    }
+
+    #[tokio::test]
+    async fn test_generation_does_not_expire_with_checkpoints() {
+        let (_, _, cp_saver) =
+            tokio::time::timeout(Duration::from_secs(60), setup_with_table_ttl(1, 1))
+                .await
+                .expect("checkpoint saver setup timed out");
+        let generation = GenerationTimestamp {
+            timestamp: CqlTimestamp(42),
+        };
+        let mut checkpoint = Checkpoint {
+            timestamp: Duration::from_secs(128),
+            stream_id: StreamID { id: vec![1] },
+            generation: generation.clone(),
+        };
+
+        cp_saver.save_new_generation(&generation).await.unwrap();
+        cp_saver.save_checkpoint(&checkpoint).await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        checkpoint.timestamp += Duration::from_secs(1);
+        cp_saver.save_checkpoint(&checkpoint).await.unwrap();
+
+        assert_eq!(
+            cp_saver.load_last_generation().await.unwrap(),
+            Some(generation)
+        );
+        assert_eq!(
+            cp_saver
+                .load_last_checkpoint(&checkpoint.stream_id)
+                .await
+                .unwrap(),
+            Some(checkpoint.timestamp)
         );
     }
 
