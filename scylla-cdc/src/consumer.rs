@@ -281,6 +281,8 @@ impl CDCRow<'_> {
     /// Returns new empty vector if the value is `null` or such column doesn't exist.
     /// The returned value is always owned.
     /// Leaves `None` in place of taken data.
+    // The column `cdc$deleted_elements_<col>` is always a set, so this match needs only `Set`.
+    #[cfg_attr(nightly_lints, allow(non_exhaustive_omitted_patterns))]
     pub fn take_deleted_elements(&mut self, name: &str) -> Vec<CqlValue> {
         self.schema
             .deleted_el_mapping

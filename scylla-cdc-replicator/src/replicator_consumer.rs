@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -26,6 +27,19 @@ use scylla_cdc::consumer::*;
 #[error("Encountered unknown type in CDC table: {typ:?}")]
 struct UnknownTypeError {
     typ: ColumnType<'static>,
+}
+
+/// Prepares the index of a list element for `SCYLLA_TIMEUUID_LIST_INDEX(?)`.
+/// The CDC log gives the index as a `timeuuid`, but the bind marker of this
+/// function has the type `uuid`, and the driver rejects a `timeuuid` value for it.
+/// So a `timeuuid` becomes a `uuid` with the same bytes. Other values stay unchanged.
+// Only a `timeuuid` needs a conversion, so this match needs only `Timeuuid`.
+#[cfg_attr(nightly_lints, allow(non_exhaustive_omitted_patterns))]
+fn list_index_as_uuid(index: &CqlValue) -> Cow<'_, CqlValue> {
+    match index {
+        CqlValue::Timeuuid(u) => Cow::Owned(CqlValue::Uuid((*u).into())),
+        _ => Cow::Borrowed(index),
+    }
 }
 
 struct PreparedStatementCache {
@@ -488,15 +502,8 @@ impl ReplicatorConsumer {
             for (key, val) in added_elements {
                 let mut inner_values_for_update = Vec::new();
                 values_for_update.clone_into(&mut inner_values_for_update);
-                let mut key_actual = None;
-                let key = match key {
-                    CqlValue::Timeuuid(u) => {
-                        key_actual.replace(CqlValue::Uuid((*u).into()));
-                        key_actual.as_ref()
-                    }
-                    _ => Some(key),
-                };
-                inner_values_for_update[1] = key;
+                let key = list_index_as_uuid(key);
+                inner_values_for_update[1] = Some(&*key);
                 inner_values_for_update[2] = Some(val);
 
                 self.precomputed_queries
@@ -508,15 +515,8 @@ impl ReplicatorConsumer {
         for removed in data.get_deleted_elements(column_name) {
             let mut inner_values_for_update = Vec::new();
             values_for_update.clone_into(&mut inner_values_for_update);
-            let mut removed_actual = None;
-            let removed = match removed {
-                CqlValue::Timeuuid(u) => {
-                    removed_actual.replace(CqlValue::Uuid((*u).into()));
-                    removed_actual.as_ref()
-                }
-                _ => Some(removed),
-            };
-            inner_values_for_update[1] = removed;
+            let removed = list_index_as_uuid(removed);
+            inner_values_for_update[1] = Some(&*removed);
             inner_values_for_update[2] = None;
 
             self.precomputed_queries
