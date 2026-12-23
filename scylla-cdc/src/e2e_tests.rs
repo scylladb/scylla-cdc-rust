@@ -60,6 +60,8 @@ mod tests {
     }
 
     impl PrimaryKeyValue {
+        // Test code: a value of another type fails the test.
+        #[cfg_attr(nightly_lints, allow(non_exhaustive_omitted_patterns))]
         pub fn from_cql(cql_val: &CqlValue) -> Option<PrimaryKeyValue> {
             match cql_val {
                 CqlValue::Int(x) => Some(PrimaryKeyValue::Int(*x)),
@@ -125,6 +127,8 @@ mod tests {
                 values
             };
             let op_type = data.operation.clone();
+            // Test code: a value of another type fails the test.
+            #[cfg_attr(nightly_lints, allow(non_exhaustive_omitted_patterns))]
             let ck = match data.take_value("ck") {
                 Some(CqlValue::Int(x)) => Some(x),
                 None => None,

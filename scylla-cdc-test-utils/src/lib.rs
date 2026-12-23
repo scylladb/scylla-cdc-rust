@@ -1,3 +1,12 @@
+// With `--cfg nightly_lints` (see `scripts/check-nightly-lints.sh`), a `match`
+// that names a variant of a `#[non_exhaustive]` enum of another crate, for
+// example of the Rust Driver, must name every known variant of that enum.
+#![cfg_attr(
+    nightly_lints,
+    feature(non_exhaustive_omitted_patterns_lint),
+    deny(non_exhaustive_omitted_patterns)
+)]
+
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;

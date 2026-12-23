@@ -30,3 +30,13 @@ jobs:
         run: cargo build --verbose
       - name: Run tests
         run: cargo test --verbose
+
+  nightly-lints:
+    name: Nightly lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The script installs the pinned nightly with the runner's rustup.
+      # It needs no ScyllaDB, because it only runs `cargo check`.
+      - name: Check matches on Rust Driver enums with the nightly lint
+        run: scripts/check-nightly-lints.sh

@@ -136,6 +136,8 @@ mod tests {
         panic!()
     }
 
+    // Test code: a value of another type gets the full comparison.
+    #[cfg_attr(nightly_lints, allow(non_exhaustive_omitted_patterns))]
     fn equal_rows(original_row: &Row, replicated_row: &Row) -> bool {
         if original_row.columns.len() != replicated_row.columns.len() {
             return false;
