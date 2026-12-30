@@ -12,6 +12,13 @@
       "matchManagers": ["github-actions"],
       "pinDigests": true,
       "minimumReleaseAge": "60 days"
+    },
+    {
+      "description": "Allow ScyllaDB workflow and image updates at any time. Each new commit on a tracked branch would restart the age check.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["scylladb/**"],
+      "schedule": ["at any time"],
+      "minimumReleaseAge": null
     }
   ]
 }
