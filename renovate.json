@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigestsToSemver"],
+  "enabledManagers": ["github-actions"],
+  "schedule": ["* * * * 6"],
+  "packageRules": [
+    {
+      "matchDatasources": ["github-runners"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "pinDigests": true,
+      "minimumReleaseAge": "60 days"
+    }
+  ]
+}
