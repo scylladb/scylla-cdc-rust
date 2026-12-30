@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       scylladb1:
-        image: scylladb/scylla
+        image: scylladb/scylla:latest@sha256:500bee6112c49bac6d5cd23b56bbd9edc6a9f389c3f41b8910563c8565876be5
         ports:
           - 9042:9042
         options: --health-cmd "cqlsh --debug" --health-interval 5s --health-retries 10
