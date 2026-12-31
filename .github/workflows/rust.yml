@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,14 +17,16 @@ jobs:
     runs-on: ubuntu-latest
     services:
       scylladb1:
-        image: scylladb/scylla
+        image: scylladb/scylla:latest@sha256:500bee6112c49bac6d5cd23b56bbd9edc6a9f389c3f41b8910563c8565876be5
         ports:
           - 9042:9042
         options: --health-cmd "cqlsh --debug" --health-interval 5s --health-retries 10
         volumes:
           - ${{ github.workspace }}:/workspace
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Format check
         run: cargo fmt --verbose --all -- --check
       - name: Clippy check
@@ -36,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The script installs the pinned nightly with the runner's rustup.
       # It needs no ScyllaDB, because it only runs `cargo check`.
       - name: Check matches on Rust Driver enums with the nightly lint
